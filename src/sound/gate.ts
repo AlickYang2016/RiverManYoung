@@ -35,7 +35,10 @@ export function impactLevel(speed: number): number {
 }
 
 export type ImpactGate = {
-  /** Returns the voice level for this contact, or 0 when it is gated (too slow, or inside the material's debounce window). */
+  /**
+   * Returns the voice level for this contact, or 0 when it is gated (too slow, or inside the material's debounce window).
+   * A contact with no usable time (`now` not finite) is gated too, and leaves the window as it was.
+   */
   admit(material: Material, speed: number, now: number): number;
   reset(): void;
 };
@@ -45,9 +48,11 @@ export function createImpactGate(debounce: Readonly<Record<Material, number>> = 
   return {
     admit(material, speed, now) {
       const level = impactLevel(speed);
-      if (level <= 0) return 0;
+      // (a stored NaN time would open the window, a stored Infinity would never let it close)
+      if (level <= 0 || !Number.isFinite(now)) return 0;
       const prev = last.get(material);
-      if (prev && now - prev.t < debounce[material] && speed < prev.speed * OVERRIDE_RATIO) return 0;
+      // (equal speeds are compared too: Infinity is not less than twice itself, but it is no faster either)
+      if (prev && now - prev.t < debounce[material] && (speed < prev.speed * OVERRIDE_RATIO || speed === prev.speed)) return 0;
       last.set(material, { t: now, speed });
       return level;
     },
@@ -63,22 +68,30 @@ export type VoicePool = {
   /**
    * Try to start a voice. When the pool is full, `force` (UI sounds) steals the oldest voice; otherwise the quietest
    * voice is stolen only if the newcomer is louder, else the newcomer is dropped. Returns false when dropped.
+   * Always dropped, forced or not, with the pool left as it was: any voice when the pool has no slots, a `now` that is not
+   * finite, a voice whose level or start is not finite or whose end is invalid or already past (an end of Infinity is a voice that loops).
    */
   claim(v: VoiceHandle, now: number, force?: boolean): boolean;
-  /** Voices still sounding at `now`. */
+  /** Voices still sounding at `now` (every voice held, when `now` is not finite). */
   active(now: number): number;
   clear(): void;
 };
 
 export function createVoicePool(max = MAX_VOICES): VoicePool {
+  // whole slots only, so the cap is never exceeded: 2.5 is 2, a negative or NaN cap is 0
+  const slots = Math.max(0, Math.floor(max) || 0);
   let voices: VoiceHandle[] = [];
   const prune = (now: number) => {
+    // (Infinity would forget voices that are still sounding)
+    if (!Number.isFinite(now)) return;
     if (voices.some((v) => v.end <= now)) voices = voices.filter((v) => v.end > now);
   };
   return {
     claim(v, now, force = false) {
+      if (slots === 0 || !Number.isFinite(now)) return false;
+      if (!Number.isFinite(v.level) || !Number.isFinite(v.start) || !(v.end > now && v.end > v.start)) return false;
       prune(now);
-      if (voices.length >= max) {
+      if (voices.length >= slots) {
         let victim = 0;
         for (let i = 1; i < voices.length; i++) {
           const a = voices[i]!;
@@ -87,8 +100,14 @@ export function createVoicePool(max = MAX_VOICES): VoicePool {
         }
         const target = voices[victim]!;
         if (!force && v.level <= target.level) return false;
-        target.stop(now);
+        // The slot is freed first and a failing stop (a source already torn down) is let go: a victim left in the pool would be
+        // picked, and fail, again on every later claim
         voices.splice(victim, 1);
+        try {
+          target.stop(now);
+        } catch {
+          // best effort: the newcomer still plays
+        }
       }
       voices.push(v);
       return true;
